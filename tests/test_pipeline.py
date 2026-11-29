@@ -269,10 +269,30 @@ class TestPipeline(DBTestCase):
         self.assertEqual(j["status"], "done", j["error"])
 
     def test_07_cancel(self):
-        from app import jobs
-        j = jobs.enqueue("gen_ppt", self.ws, {"topic": "取消", "pages": 20, "image_mode": "none"})
-        time.sleep(1.5)
-        jobs.request_cancel(j["id"])
+        from unittest.mock import patch
+        from app import db, jobs
+        from app.pipeline import ppt
+
+        outline_ready = threading.Event()
+        release_outline = threading.Event()
+        make_outline = ppt.make_outline
+
+        def paused_outline(ctx, sources):
+            outline = make_outline(ctx, sources)
+            outline_ready.set()
+            if not release_outline.wait(60):
+                raise TimeoutError("测试未释放大纲结果")
+            return outline
+
+        with patch.object(ppt, "make_outline", paused_outline):
+            j = jobs.enqueue("gen_ppt", self.ws, {"topic": "取消", "pages": 20, "image_mode": "none"})
+            try:
+                self.assertTrue(outline_ready.wait(30), "worker 未收到模拟接口的大纲")
+                self.assertEqual(jobs.get(j["id"])["status"], "running")
+                jobs.request_cancel(j["id"])
+                self.assertEqual(jobs.get(j["id"])["status"], "cancelling")
+            finally:
+                release_outline.set()
         t0 = time.time()
         while time.time() - t0 < 120:
             s = jobs.get(j["id"])["status"]
@@ -280,7 +300,6 @@ class TestPipeline(DBTestCase):
                 break
             time.sleep(0.3)
         self.assertEqual(s, "cancelled")
-        from app import db
         self.assertIsNone(db.one("SELECT id FROM versions WHERE job_id=?", (j["id"],)), "取消后不写入版本")
 
 
