@@ -103,13 +103,22 @@ def _register_files(workspace_id: str, work_id: str, version_id: str, manifest: 
         rec = storage.create_file_record(workspace_id, info["sha"], info.get("size", 0), name, "export",
                                          work_id=work_id, version_id=version_id, meta={"export": key}, conn=conn)
         info["file_id"] = rec["id"]
-    for page in manifest.get("pages") or []:
-        if page.get("preview"):
-            rec = storage.create_file_record(workspace_id, page["preview"], page.get("size", 0), f"page_{page.get('id')}.png",
-                                             "preview", mime="image/png", work_id=work_id, version_id=version_id, conn=conn)
-            page["file_id"] = rec["id"]
+    _register_previews(workspace_id, work_id, version_id, manifest.get("pages") or [], conn)
     # 回写 file_id 到清单
     db.update("versions", {"id": version_id}, {"manifest": manifest}, conn=conn)
+
+
+def _register_previews(workspace_id: str, work_id: str, version_id: str, pages: list[dict], conn) -> None:
+    for page in pages:
+        sha = page.get("preview")
+        if not sha:
+            continue
+        # 缓存命中及历史版本的清单可能只记录哈希。
+        if not page.get("size"):
+            page["size"] = storage.blob_path(sha).stat().st_size
+        rec = storage.create_file_record(workspace_id, sha, page["size"], f"page_{page.get('id')}.png",
+                                         "preview", mime="image/png", work_id=work_id, version_id=version_id, conn=conn)
+        page["file_id"] = rec["id"]
 
 
 def drop_previews(version_id: str) -> bool:
@@ -144,11 +153,7 @@ def set_previews(version_id: str, pages: list[dict]) -> None:
         man["pages"] = pages
         man.pop("previews_pruned", None)
         conn.execute("DELETE FROM files WHERE version_id=? AND kind='preview'", (version_id,))
-        for page in pages:
-            if page.get("preview"):
-                rec = storage.create_file_record(w["workspace_id"], page["preview"], page.get("size", 0), f"page_{page.get('id')}.png",
-                                                 "preview", mime="image/png", work_id=v["work_id"], version_id=version_id, conn=conn)
-                page["file_id"] = rec["id"]
+        _register_previews(w["workspace_id"], v["work_id"], version_id, pages, conn)
         db.update("versions", {"id": version_id}, {"manifest": man}, conn=conn)
 
 

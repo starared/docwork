@@ -9,6 +9,56 @@ from base import DBTestCase
 
 
 class TestRegressions(DBTestCase):
+    def test_excel_sum_checks_follow_rows_and_cross_sheet_edits(self):
+        from app.spec.ops import apply_wb_ops
+        from app.spec.workbook import Workbook
+
+        wb = Workbook.model_validate({"title": "Totals", "sheets": [
+            {"name": "Inputs", "rows": [[8]]},
+            {"name": "Report", "columns": [{"header": "amount"}],
+             "rows": [[None], ["=Inputs!A1"], [2], ["=SUM(A3:A4)"]],
+             "expected": [{"cell": "A5", "sum_from_row": 3, "value": 10},
+                          {"cell": "B4", "value": 7}]},
+        ]})
+
+        def edit(op, **fields):
+            nonlocal wb
+            wb, _ = apply_wb_ops(wb, [{"sheet": "Report", "op": op, **fields}])
+            return [(e.cell, e.sum_from_row, e.value) for e in wb.sheet("Report").expected]
+
+        fixed = ("B4", None, 7)
+        self.assertEqual(edit("set_columns", columns=[{"header": "amount", "width": 22}]),
+                         [("A5", 3, 10), fixed])
+        self.assertEqual(edit("set_cell", sheet="Inputs", cell="A1", value=9), [("A5", 3, None), fixed])
+        self.assertEqual(edit("insert_rows", row=2, values=[[0], [0]]), [("A7", 5, None), fixed])
+        self.assertEqual(edit("insert_rows", row=6, values=[[4]]), [("A8", 5, None), fixed])
+        self.assertEqual(edit("delete_rows", row=4, count=2), [("A6", 4, None), fixed])
+        self.assertEqual(edit("set_columns", columns=[]), [("A5", 3, None), fixed])
+        self.assertEqual(edit("set_columns", columns=[{"header": "amount"}]), [("A6", 4, None), fixed])
+        self.assertEqual(edit("delete_rows", row=6, count=3), [fixed])
+
+    def test_backup_rotation_preserves_manual_copies(self):
+        import sqlite3
+        from contextlib import closing
+        from app import scheduler
+        directory = scheduler.get_settings().backup_dir
+        manual = directory / "docwork-before-upgrade.sqlite3"
+        manual.write_bytes(b"manual")
+        previous = [directory / f"docwork-2020010{i}-010000.sqlite3" for i in range(1, 8)]
+        for path in previous:
+            path.touch()
+        latest = scheduler.backup_db()
+        self.assertEqual(manual.read_bytes(), b"manual")
+        self.assertFalse(previous[0].exists())
+        self.assertTrue(all(p.exists() for p in previous[1:]))
+        with closing(sqlite3.connect(latest)) as conn:
+            self.assertEqual(conn.execute("PRAGMA quick_check").fetchone()[0], "ok")
+        before = set(directory.iterdir())
+        with patch.object(scheduler.sqlite3, "connect", side_effect=sqlite3.OperationalError):
+            with self.assertRaises(sqlite3.OperationalError):
+                scheduler.backup_db()
+        self.assertEqual(set(directory.iterdir()), before)
+
     def test_zip_limits_before_metadata_decompression(self):
         from app import db
         from app.tools import limits
@@ -360,7 +410,11 @@ class TestRegressions(DBTestCase):
                     db.migrate(conn)
                 conn.execute("INSERT INTO works(id,workspace_id,kind,title,created_at,updated_at) VALUES('w','ws','doc','old',1,1)")
                 conn.execute("INSERT INTO versions(id,work_id,number,source,spec,created_at) VALUES('v','w',1,'generate','{}',1)")
+                conn.execute("INSERT INTO blobs(sha,size,created_at) VALUES('preview-sha',512,1)")
+                conn.execute("INSERT INTO files(id,workspace_id,sha,name,mime,size,kind,version_id,created_at) "
+                             "VALUES('f','ws','preview-sha','page.png','image/png',0,'preview','v',1)")
                 db.migrate(conn)
+                self.assertEqual(conn.execute("SELECT size FROM files WHERE id='f'").fetchone()[0], 512)
                 row = dict(conn.execute("SELECT * FROM versions WHERE id='v'").fetchone())
                 self.assertEqual(row['spec'], '{}')
                 self.assertEqual(row['number'], 1)

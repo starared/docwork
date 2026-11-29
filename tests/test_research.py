@@ -74,6 +74,7 @@ class TestResearchPipeline(DBTestCase):
         for th in cls.threads:
             th.join(timeout=30)
         cls.srv.shutdown()
+        cls.srv.server_close()
         research.ALLOW_PRIVATE = False
         os.environ.pop("DW_SEARXNG_URL", None)
         config.reset_settings()

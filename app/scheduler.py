@@ -5,10 +5,13 @@
 from __future__ import annotations
 
 import logging
+import re
 import shutil
 import sqlite3
 import subprocess
+import tempfile
 import time
+from contextlib import closing
 from pathlib import Path
 
 from . import accounts, db, jobs, quota, storage, works
@@ -46,15 +49,23 @@ def expire_files() -> int:
 
 def prune_versions() -> int:
     """每个作品只保留最近 N 个未加星标的版本（当前版本和星标版本始终保留）。"""
-    keep = int(setting("keep_versions"))
+    keep = max(0, int(setting("keep_versions")))
     n = 0
-    for w in db.all_("SELECT id, current_version_id FROM works"):
-        vs = db.all_("SELECT id, starred FROM versions WHERE work_id=? ORDER BY number DESC", (w["id"],))
-        unstarred = [v for v in vs if not v["starred"] and v["id"] != w["current_version_id"]]
-        for v in unstarred[max(0, keep - 1):]:
-            db.run("DELETE FROM files WHERE version_id=?", (v["id"],))
-            db.run("DELETE FROM versions WHERE id=?", (v["id"],))
-            n += 1
+    for w in db.all_("SELECT work_id FROM versions WHERE starred=0 GROUP BY work_id HAVING COUNT(*) > ?", (keep,)):
+        with db.tx() as conn:
+            # 当前版本若未加星标，占用一个保留名额，且优先于其他未加星标版本。
+            old = db.all_(
+                "SELECT v.id, w.current_version_id FROM versions v JOIN works w ON w.id=v.work_id "
+                "WHERE v.work_id=? AND v.starred=0 "
+                "ORDER BY (v.id=w.current_version_id) DESC, v.number DESC LIMIT -1 OFFSET ?",
+                (w["work_id"], keep), conn=conn,
+            )
+            for v in old:
+                if v["id"] == v["current_version_id"]:  # 兼容旧配置的零保留名额
+                    continue
+                conn.execute("DELETE FROM files WHERE version_id=?", (v["id"],))
+                conn.execute("DELETE FROM versions WHERE id=?", (v["id"],))
+                n += 1
     return n
 
 
@@ -238,13 +249,17 @@ def backup_db() -> Path:
     """SQLite 在线备份，保留最近 7 份。"""
     s = get_settings()
     dst = s.backup_dir / time.strftime("docwork-%Y%m%d-%H%M%S.sqlite3")
-    src = sqlite3.connect(str(s.db_path))
-    out = sqlite3.connect(str(dst))
-    with out:
-        src.backup(out)
-    src.close()
-    out.close()
-    files = sorted(s.backup_dir.glob("docwork-*.sqlite3"))
+    # 只在在线备份完成后发布，避免失败的副本参与轮换。
+    with tempfile.NamedTemporaryFile(dir=s.backup_dir, delete=False) as tmp:
+        pending = Path(tmp.name)
+    try:
+        with closing(sqlite3.connect(str(s.db_path))) as src, closing(sqlite3.connect(str(pending))) as out:
+            src.backup(out)
+        pending.replace(dst)
+    finally:
+        pending.unlink(missing_ok=True)
+    files = sorted(f for f in s.backup_dir.glob("docwork-*.sqlite3")
+                   if re.fullmatch(r"docwork-[0-9]{8}-[0-9]{6}\.sqlite3", f.name))
     for f in files[:-7]:
         f.unlink(missing_ok=True)
     db.set_setting("last_db_backup", {"path": str(dst), "at": now()})
