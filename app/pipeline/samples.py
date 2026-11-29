@@ -100,7 +100,7 @@ def sample_workbook() -> dict:
             "cond_formats": [{"range": "E3:E4", "kind": "greater_than", "value": 0.1, "color": "#C6EFCE"}],
             "validations": [],
             "charts": [{"type": "column", "title": "月度销售", "categories": "A2:A4", "values": ["B1:B4", "C1:C4"], "anchor": "G2"}],
-            "expected": [{"cell": "D5", "value": 7150}, {"cell": "B5", "value": 4050}],
+            "expected": [{"cell": "D5", "value": 7150, "sum_from_row": 2}, {"cell": "B5", "value": 4050, "sum_from_row": 2}],
         }],
     }
 

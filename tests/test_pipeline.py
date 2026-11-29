@@ -39,6 +39,7 @@ class TestPipeline(DBTestCase):
         for th in cls.threads:
             th.join(timeout=30)
         cls.srv.shutdown()
+        cls.srv.server_close()
         import os
         from app.pipeline import research
         research.ALLOW_PRIVATE = False
@@ -95,6 +96,11 @@ class TestPipeline(DBTestCase):
         p1 = {p["id"]: p["preview"] for p in v["manifest"]["pages"]}
         p2 = {p["id"]: p["preview"] for p in v2["manifest"]["pages"]}
         self.assertEqual(sum(1 for k in p1 if p1[k] == p2.get(k)), 11)
+        from app import storage
+        for page in v2["manifest"]["pages"]:
+            expected_size = storage.blob_path(page["preview"]).stat().st_size
+            self.assertEqual(page["size"], expected_size)
+            self.assertEqual(storage.get_file(page["file_id"])["size"], expected_size)
         # 基于旧版本的修改被拒绝
         e2 = self.run_job("edit", {"instruction": "再改", "scope": {"type": "all"}, "base_version_id": v["id"]}, work_id=wid)
         self.assertEqual(e2["status"], "failed")
@@ -166,6 +172,14 @@ class TestPipeline(DBTestCase):
         pv = v["manifest"]["preview"]["按地区汇总"]["rows"]
         self.assertEqual(pv[1], ["华东", 150])
         self.assertEqual(pv[-1], ["合计", 260])
+        edited = self.run_job("manual_edit", {
+            "base_version_id": v["id"],
+            "ops": [{"op": "set_cell", "sheet": "按地区汇总", "cell": "B2", "value": 160}],
+        }, work_id=j["result"]["work_id"])
+        self.assertEqual(edited["status"], "done", edited["error"])
+        updated = works.get_version(edited["result"]["version_id"])
+        self.assertEqual(updated["manifest"]["issues"], [])
+        self.assertEqual(updated["manifest"]["preview"]["按地区汇总"]["rows"][-1], ["合计", 270])
 
     def test_05_import_inplace_and_rebuild(self):
         from app import works
@@ -255,10 +269,30 @@ class TestPipeline(DBTestCase):
         self.assertEqual(j["status"], "done", j["error"])
 
     def test_07_cancel(self):
-        from app import jobs
-        j = jobs.enqueue("gen_ppt", self.ws, {"topic": "取消", "pages": 20, "image_mode": "none"})
-        time.sleep(1.5)
-        jobs.request_cancel(j["id"])
+        from unittest.mock import patch
+        from app import db, jobs
+        from app.pipeline import ppt
+
+        outline_ready = threading.Event()
+        release_outline = threading.Event()
+        make_outline = ppt.make_outline
+
+        def paused_outline(ctx, sources):
+            outline = make_outline(ctx, sources)
+            outline_ready.set()
+            if not release_outline.wait(60):
+                raise TimeoutError("测试未释放大纲结果")
+            return outline
+
+        with patch.object(ppt, "make_outline", paused_outline):
+            j = jobs.enqueue("gen_ppt", self.ws, {"topic": "取消", "pages": 20, "image_mode": "none"})
+            try:
+                self.assertTrue(outline_ready.wait(30), "worker 未收到模拟接口的大纲")
+                self.assertEqual(jobs.get(j["id"])["status"], "running")
+                jobs.request_cancel(j["id"])
+                self.assertEqual(jobs.get(j["id"])["status"], "cancelling")
+            finally:
+                release_outline.set()
         t0 = time.time()
         while time.time() - t0 < 120:
             s = jobs.get(j["id"])["status"]
@@ -266,7 +300,6 @@ class TestPipeline(DBTestCase):
                 break
             time.sleep(0.3)
         self.assertEqual(s, "cancelled")
-        from app import db
         self.assertIsNone(db.one("SELECT id FROM versions WHERE job_id=?", (j["id"],)), "取消后不写入版本")
 
 

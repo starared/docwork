@@ -81,6 +81,31 @@ class TestAccounts(DBTestCase):
             accounts.rate_limit("k1", 3)
 
 
+class TestVersionRetention(DBTestCase):
+    def test_starred_versions_do_not_count_toward_limit(self):
+        from app import db, scheduler, works
+        db.set_setting("keep_versions", 3)
+        for current_starred, expected in [(True, [6, 5, 4, 3, 1]), (False, [6, 5, 4, 1])]:
+            with self.subTest(current_starred=current_starred):
+                work = works.create_work("ws", "doc", "保留版本测试")
+                for number in range(1, 7):
+                    version = works.add_version(work, job_id=None, source="manual")
+                    if number == 1 or (number == 6 and current_starred):
+                        db.update("versions", {"id": version["id"]}, {"starred": 1})
+                self.assertEqual(scheduler.prune_versions(), 6 - len(expected))
+                self.assertEqual([v["number"] for v in works.list_versions(work)], expected)
+                self.assertEqual(scheduler.prune_versions(), 0)
+
+        for legacy_limit in (0, -1):
+            with self.subTest(legacy_limit=legacy_limit):
+                db.set_setting("keep_versions", legacy_limit)
+                work = works.create_work("ws", "doc", "旧版保留设置")
+                works.add_version(work, job_id=None, source="manual")
+                current = works.add_version(work, job_id=None, source="manual")
+                scheduler.prune_versions()
+                self.assertEqual([v["id"] for v in works.list_versions(work)], [current["id"]])
+
+
 class TestJobsAndQuota(DBTestCase):
     def setUp(self):
         from app import db
@@ -324,6 +349,7 @@ class TestHardening(DBTestCase):
         finally:
             research.ALLOW_PRIVATE = False
             srv.shutdown()
+            srv.server_close()
 
     def test_netfetch_pins_and_limits(self):
         """抓取：逐跳重定向、内网拦截、大小上限、以原域名发送 Host。"""
@@ -373,6 +399,7 @@ class TestHardening(DBTestCase):
                 netfetch.fetch("ftp://example.com/x", max_bytes=10)
         finally:
             srv.shutdown()
+            srv.server_close()
 
     def test_sandbox_limits_applied_without_preexec(self):
         """资源限制由 limited.py 在 exec 前设置；找不到程序时报出明确错误。"""

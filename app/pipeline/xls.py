@@ -203,8 +203,9 @@ def df_sheet(name: str, df: pd.DataFrame, totals: bool = False, chart: dict | No
             if pd.api.types.is_numeric_dtype(df[c]):
                 L = get_column_letter(j + 1)
                 tot[j] = f"=SUM({L}2:{L}{n + 1})"
-                val = float(pd.to_numeric(df[c], errors="coerce").fillna(0).sum())
-                expected.append({"cell": f"{L}{n + 2}", "value": val, "tolerance": max(1e-6, abs(val) * 1e-9)})
+                # Excel 的 SUM 对引用范围内的布尔值求和为 0。
+                val = 0.0 if pd.api.types.is_bool_dtype(df[c]) else float(df[c].sum())
+                expected.append({"cell": f"{L}{n + 2}", "value": val, "sum_from_row": 2})
         rows.append(tot)
     charts = []
     if chart and chart.get("x") in cols and n:

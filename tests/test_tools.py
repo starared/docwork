@@ -45,6 +45,67 @@ class TestTools(DBTestCase):
         self.assertEqual(ooxml.validate_package(self.docx), [])
         self.assertEqual(ooxml.inventory(self.docx).get("charts"), 1)
 
+    def test_excel_formula_validation_after_edit(self):
+        from openpyxl import load_workbook
+        from app.render.xlsx_render import render_workbook
+        from app.spec.ops import apply_wb_ops
+        from app.spec.workbook import Workbook
+        from app.tools.xlsx_verify import verify
+
+        data = sample_workbook()
+        data["sheets"].append({"name": "O'Brien", "rows": [[100]]})
+        original = Workbook.model_validate(data)
+        edited, _ = apply_wb_ops(original, [
+            {"op": "set_cell", "sheet": "销售数据", "cell": "E2", "value": "=LOG10('o''brien'!$a$1)"},
+            {"op": "set_cell", "sheet": "销售数据", "cell": "E5", "value": "=Z99"},
+        ])
+        path = self.w / "formula_edit.xlsx"
+        rendered = render_workbook(edited, path)
+        checked = verify(path, edited, self.w / "formula_check", rendered.counts)
+        self.assertEqual(checked["preview"]["销售数据"]["rows"][1][4], 2)
+        self.assertEqual([(p["cell"], p["kind"]) for p in checked["problems"]], [("E5", "ref_out_of_range")])
+        book = load_workbook(path)
+        try:
+            sheet = book["销售数据"]
+            self.assertEqual(sheet["E2"].value, "=LOG10('o''brien'!$a$1)")
+            self.assertEqual(sheet["E2"].number_format, "0.0%")
+            self.assertEqual(sheet._charts[0].series[0].val.numRef.f, "'销售数据'!$B$2:$B$4")
+        finally:
+            book.close()
+
+    def test_excel_automatic_totals_and_fixed_expectations_after_edit(self):
+        from app.render.xlsx_render import render_workbook
+        from app.spec.ops import apply_wb_ops
+        from app.spec.workbook import Workbook
+        from app.tools.xlsx_verify import verify
+
+        def check(workbook, name):
+            path = self.w / f"{name}.xlsx"
+            rendered = render_workbook(workbook, path)
+            return verify(path, workbook, self.w / name, rendered.counts)
+
+        original = Workbook.model_validate(sample_workbook())
+        edited, _ = apply_wb_ops(original, [
+            {"op": "set_cell", "sheet": "销售数据", "cell": "B2", "value": 1210},
+        ])
+        result = check(edited, "sales_edit")
+        self.assertEqual(result["problems"], [])
+        totals = result["preview"]["销售数据"]["rows"][4]
+        self.assertEqual((totals[1], totals[3]), (4060, 7160))
+
+        # 保存用户给出的固定验收值，然后再次修改输入并故意写错两处合计。
+        saved = edited.model_dump(mode="json")
+        saved["sheets"][0]["expected"].append({"cell": "D2", "value": 2190})
+        broken, _ = apply_wb_ops(Workbook.model_validate(saved), [
+            {"op": "set_cell", "sheet": "销售数据", "cell": "B2", "value": 1220},
+            {"op": "set_cell", "sheet": "销售数据", "cell": "B5", "value": 4060},
+            {"op": "set_cell", "sheet": "销售数据", "cell": "D5", "value": "=SUM(D3:D4)"},
+        ])
+        result = check(broken, "sales_wrong_totals")
+        self.assertCountEqual([(p["cell"], p["kind"]) for p in result["problems"]],
+                              [("D2", "expected_mismatch"), ("B5", "expected_mismatch"),
+                               ("D5", "expected_mismatch")])
+
     def test_sniff_and_limits(self):
         from app.tools import limits
         from app.util import UserError

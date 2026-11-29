@@ -63,10 +63,25 @@ class SheetChart(Model):
 
 
 class ExpectedValue(Model):
-    """由 pandas 独立计算的关键结果，用于验证公式。"""
+    """固定验收值，或本列上方数据的合计。自动合计首次生成时可附独立计算的原始值。"""
     cell: str
-    value: float
+    value: float | None = None
     tolerance: float = 1e-6
+    sum_from_row: int | None = Field(default=None, ge=1, le=1048576)
+
+    @model_validator(mode="after")
+    def _check_reference(self):
+        if self.sum_from_row is None:
+            if self.value is None:
+                raise ValueError("固定验收值缺少 value")
+        else:
+            match = re.fullmatch(r"\$?([A-Za-z]{1,3})\$?([1-9][0-9]{0,6})", self.cell)
+            if not match:
+                raise ValueError("自动合计必须指向单个单元格")
+            from openpyxl.utils import column_index_from_string
+            if column_index_from_string(match[1]) > 16384 or not self.sum_from_row <= int(match[2]) <= 1048576:
+                raise ValueError("自动合计的来源行或目标单元格超出有效范围")
+        return self
 
 
 class Sheet(Model):
