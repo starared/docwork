@@ -278,6 +278,11 @@ MIGRATIONS: list[str] = [
         FROM endpoints WHERE kind IN ('text', 'vision', 'image') AND model <> '';
     UPDATE endpoints SET kind = 'openai', capabilities = '{}' WHERE kind IN ('text', 'vision', 'image');
     """,
+    # v4：补回旧版复用 PPT 预览时漏记的文件大小。
+    """
+    UPDATE files SET size=b.size FROM blobs AS b
+    WHERE files.sha=b.sha AND files.kind='preview' AND files.size=0 AND b.size>0;
+    """,
 ]
 
 _local = threading.local()

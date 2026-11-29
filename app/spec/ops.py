@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+from copy import deepcopy
 from typing import Any
 
 from ..util import UserError, new_id
@@ -253,11 +254,29 @@ def parse_range(s: str) -> dict:
     return {"sheet": sheet.strip("'"), "r1": r1, "c1": c1, "r2": r2 or r1, "c2": c2 or c1}
 
 
+def _shift_sum_rows(sheet: dict, row: int, delta: int) -> None:
+    """跟随插入或删除的数据行移动自动合计。固定验收值始终指向原单元格。"""
+    expected = sheet.get("expected") or []
+    for check in expected.copy():
+        start = check.get("sum_from_row")
+        if start is None:
+            continue
+        target, _ = _addr(check["cell"])
+        if delta < 0 and row <= target < row - delta:
+            expected.remove(check)
+            continue
+        if target >= row:
+            check["cell"] = check["cell"].rstrip("0123456789") + str(target + delta)
+        if start >= row:
+            check["sum_from_row"] = max(row, start + delta)
+
+
 def apply_wb_ops(wb: Workbook, ops: list[dict], scope: dict | None = None) -> tuple[Workbook, list[str]]:
     scope = scope or {"type": "all"}
     d = wb.model_dump(mode="json")
     rng = parse_range(scope["range"]) if scope.get("type") == "range" else None
     changed: list[str] = []
+    data_changed = False
 
     def sheet(name):
         for s in d["sheets"]:
@@ -266,20 +285,25 @@ def apply_wb_ops(wb: Workbook, ops: list[dict], scope: dict | None = None) -> tu
         raise OpError(f"工作表不存在：{name}")
 
     def put(s, r, c, v):
+        nonlocal data_changed
         if rng and not _in_range(s["name"], r, c, rng):
             raise OpError("修改超出了选中的单元格区域")
         hdr = 1 if s["columns"] else 0
         if r == 1 and hdr:
+            label = "" if v is None else str(v)
+            data_changed |= c > len(s["columns"]) or s["columns"][c - 1]["header"] != label
             while len(s["columns"]) < c:
                 s["columns"].append({"header": ""})
-            s["columns"][c - 1]["header"] = "" if v is None else str(v)
+            s["columns"][c - 1]["header"] = label
             return
         ri = r - 1 - hdr
+        data_changed |= ri >= len(s["rows"]) or c > len(s["rows"][ri])
         while len(s["rows"]) <= ri:
             s["rows"].append([])
         row = s["rows"][ri]
         while len(row) < c:
             row.append(None)
+        data_changed |= type(row[c - 1]) is not type(v) or row[c - 1] != v
         row[c - 1] = v
 
     for op in ops:
@@ -300,44 +324,63 @@ def apply_wb_ops(wb: Workbook, ops: list[dict], scope: dict | None = None) -> tu
             if rng:
                 raise OpError("选中单元格区域时只能修改区域内的单元格")
             if kind == "replace_sheet":
+                data_changed = True
                 s = sheet(op["sheet"])
-                new = dict(op["data"])
+                new = deepcopy(op["data"])
                 new["id"] = s["id"]
                 d["sheets"][d["sheets"].index(s)] = new
                 changed.append(s["id"])
             elif kind == "add_sheet":
-                new = dict(op["data"])
+                data_changed = True
+                new = deepcopy(op["data"])
                 new["id"] = new_id("sh")
                 d["sheets"].append(new)
                 changed.append(new["id"])
             elif kind == "delete_sheet":
+                data_changed = True
                 s = sheet(op["sheet"])
                 d["sheets"].remove(s)
             elif kind == "set_columns":
                 s = sheet(op["sheet"])
+                old_headers = [c["header"] for c in s["columns"]]
+                new_headers = [c["header"] for c in op["columns"]]
+                data_changed |= old_headers != new_headers
+                _shift_sum_rows(s, 1, int(bool(new_headers)) - int(bool(old_headers)))
                 s["columns"] = op["columns"]
                 changed.append(s["id"])
             elif kind == "add_chart":
                 s = sheet(op["sheet"])
                 s["charts"].append(op["chart"])
                 changed.append(s["id"])
-            elif kind == "delete_rows":
+            elif kind in ("delete_rows", "insert_rows"):
                 s = sheet(op["sheet"])
                 hdr = 1 if s["columns"] else 0
-                start = int(op["row"]) - 1 - hdr
-                del s["rows"][start:start + int(op.get("count", 1))]
-                changed.append(s["id"])
-            elif kind == "insert_rows":
-                s = sheet(op["sheet"])
-                hdr = 1 if s["columns"] else 0
-                start = int(op["row"]) - 1 - hdr
-                for k, rowv in enumerate(op.get("values") or [[]]):
-                    s["rows"].insert(start + k, rowv)
+                row = int(op["row"])
+                if row <= hdr:
+                    raise OpError("行号必须指向数据行")
+                start = min(row - 1 - hdr, len(s["rows"]))
+                if kind == "insert_rows":
+                    values = op.get("values") or [[]]
+                    s["rows"][start:start] = values
+                    delta = len(values)
+                else:
+                    count = max(0, int(op.get("count", 1)))
+                    delta = -min(count, len(s["rows"]) - start)
+                    del s["rows"][start:start + count]
+                if delta:
+                    _shift_sum_rows(s, start + 1 + hdr, delta)
+                    data_changed = True
                 changed.append(s["id"])
         else:
             raise OpError(f"不支持的操作：{kind}")
     if not d["sheets"]:
         raise OpError("至少保留一个工作表")
+    if data_changed:
+        # 其他工作表的输入也可能被合计列的公式引用。
+        for s in d["sheets"]:
+            for check in s.get("expected") or []:
+                if check.get("sum_from_row") is not None:
+                    check["value"] = None
     new = Workbook.model_validate(d)
     return new, list(dict.fromkeys(changed))
 
